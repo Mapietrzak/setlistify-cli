@@ -1,115 +1,236 @@
 #!/usr/bin/env node
 
-require('dotenv').config();
-const readline = require('readline');
-const { authorize } = require('./auth');
-const { getSetlists } = require('./setlist');
-const { createPlaylistFromSetlist } = require('./spotify');
-const { getOtherSetlistsAtVenue } = require('./setlist');
+import { readFileSync } from 'node:fs';
+import { parseArgs, styleText } from 'node:util';
+import { checkbox, input, select } from '@inquirer/prompts';
+import { loadConfig } from './src/config.js';
+import { UserError } from './src/errors.js';
+import { matchSongs, normalize } from './src/matching.js';
+import { createSetlistClient } from './src/setlistfm.js';
+import { authorize } from './src/spotify-auth.js';
+import { createSpotifyClient } from './src/spotify.js';
 
-function promptUser(question) {
-  return new Promise((resolve) => {
-    const rl = readline.createInterface({
-      input: process.stdin,
-      output: process.stdout,
-    });
+const HELP = `
+Usage: setlistify [artist] [options]
 
-    rl.question(question, (answer) => {
-      rl.close();
-      resolve(answer.trim());
-    });
+Build a Spotify playlist from a real concert setlist on setlist.fm.
+Anything not given as an option is asked for interactively.
+
+Options:
+  -n, --name <name>   Playlist name
+      --latest        Use the most recent show and skip all prompts,
+                      using defaults for anything not given
+      --openers       Include every other performer from the same night
+      --no-openers    Include only the main artist
+      --public        Make the playlist public (default: private)
+  -h, --help          Show this help
+  -v, --version       Show the version
+
+Examples:
+  setlistify
+  setlistify "Arctic Monkeys"
+  setlistify "Arctic Monkeys" --latest --no-openers --name "AM Live"
+`;
+
+const dim = (text) => styleText('dim', text);
+const bold = (text) => styleText('bold', text);
+const green = (text) => styleText('green', text);
+const yellow = (text) => styleText('yellow', text);
+
+async function main() {
+  const { values: options, positionals } = parseArgs({
+    allowPositionals: true,
+    allowNegative: true,
+    options: {
+      name: { type: 'string', short: 'n' },
+      latest: { type: 'boolean' },
+      openers: { type: 'boolean' },
+      public: { type: 'boolean' },
+      help: { type: 'boolean', short: 'h' },
+      version: { type: 'boolean', short: 'v' },
+    },
+  });
+
+  if (options.help) return console.log(HELP);
+  if (options.version) {
+    const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+    return console.log(pkg.version);
+  }
+
+  const config = loadConfig();
+  const setlistfm = createSetlistClient(config.setlistfmApiKey);
+
+  // 1. Artist
+  const query =
+    positionals.join(' ').trim() ||
+    (await input({ message: 'Artist or band:', validate: (v) => (v.trim() ? true : 'Enter a name.') }));
+  const artist = await chooseArtist(setlistfm, query.trim(), options);
+
+  // 2. Show
+  const shows = await setlistfm.getRecentShows(artist.mbid);
+  if (!shows.length) throw new UserError(`No past setlists with songs found for ${artist.name}.`);
+  const show = options.latest ? shows[0] : await chooseShow(shows);
+  printSetlist(show);
+
+  // 3. Openers and other performers
+  const others = await setlistfm.getOtherPerformers(show);
+  const included = [show, ...(await chooseOthers(others, options))];
+  const songs = included.flatMap((s) => s.songs);
+
+  // 4. Playlist name
+  const defaultName = `${show.artist.name} @ ${show.venue.name} (${show.date})`;
+  const name =
+    options.name?.trim() ||
+    (options.latest ? defaultName : (await input({ message: 'Playlist name:', default: defaultName })).trim()) ||
+    defaultName;
+
+  // 5. Spotify
+  const token = await authorize({ clientId: config.spotifyClientId, redirectUri: config.redirectUri });
+  const spotify = createSpotifyClient(token);
+
+  const results = await matchSongs(spotify, songs, { onProgress: printProgress });
+  process.stdout.write('\n');
+
+  const seen = new Set();
+  const uris = [];
+  const missing = [];
+  const duplicates = [];
+  for (const { song, track } of results) {
+    if (!track) missing.push(song);
+    else if (seen.has(track.uri)) duplicates.push(song);
+    else {
+      seen.add(track.uri);
+      uris.push(track.uri);
+    }
+  }
+  if (!uris.length) throw new UserError('None of the songs could be found on Spotify, so no playlist was created.');
+
+  const playlist = await spotify.createPlaylist({
+    name,
+    description: describe(included),
+    isPublic: Boolean(options.public),
+  });
+  await spotify.addTracks(playlist.id, uris);
+
+  printSummary({ name, playlist, added: uris.length, missing, duplicates });
+}
+
+async function chooseArtist(setlistfm, query, options) {
+  const artists = await setlistfm.searchArtists(query);
+  if (!artists.length) throw new UserError(`No artist called "${query}" found on setlist.fm.`);
+
+  const exact = artists.filter((a) => normalize(a.name) === normalize(query));
+  if (exact.length === 1) return exact[0];
+  if (options.latest) return exact[0] ?? artists[0];
+
+  const ordered = [...exact, ...artists.filter((a) => !exact.includes(a))].slice(0, 15);
+  return select({
+    message: 'Which artist?',
+    choices: ordered.map((a) => ({
+      name: a.disambiguation ? `${a.name} ${dim(`(${a.disambiguation})`)}` : a.name,
+      value: a,
+      short: a.name,
+    })),
   });
 }
 
-async function chooseSetlist(setlists) {
-  console.log('\n🎤 Recent Setlists:\n');
-  setlists.forEach((s, i) => {
-    const todayTag = s.isToday ? ' 🟢 (Today)' : '';
-    console.log(`${i + 1}. ${s.venue}${todayTag}`);
+function chooseShow(shows) {
+  return select({
+    message: 'Which show?',
+    pageSize: 12,
+    choices: shows.map((s) => ({
+      name: `${s.date}  ${s.venue.name}, ${s.venue.city}`,
+      value: s,
+      description: [`${s.songs.length} songs`, s.tour].filter(Boolean).join(' · '),
+      short: `${s.venue.name} (${s.date})`,
+    })),
   });
-
-  let index;
-  while (true) {
-    const input = await promptUser('\nChoose a setlist (1–' + setlists.length + '): ');
-    index = parseInt(input) - 1;
-    if (index >= 0 && index < setlists.length) break;
-    console.log('❌ Invalid selection, try again.');
-  }
-
-  return setlists[index];
 }
 
-(async () => {
-  try {
-    const artistName = process.argv[2] || await promptUser('Enter the artist/band name: ');
-    const setlists = await getSetlists(artistName);
+async function chooseOthers(others, options) {
+  if (!others.length || options.openers === false) return [];
+  if (options.openers) return others;
+  if (options.latest) return [];
 
-    console.log(`\n🔍 Searching setlists for "${artistName}"...`);
+  return checkbox({
+    message: 'Also include songs from other performers that night?',
+    choices: others.map((o) => ({ name: `${o.artist.name} ${dim(`(${o.songs.length} songs)`)}`, value: o })),
+  });
+}
 
-    if (!setlists.length) {
-      console.log(`⚠️ No setlists found for "${artistName}".`);
-      return;
+function printSetlist(show) {
+  console.log(`\n${bold(show.artist.name)} at ${show.venue.name}, ${show.venue.city} on ${show.date}`);
+  if (show.tour) console.log(dim(show.tour));
+  let inEncore = false;
+  show.songs.forEach((song, i) => {
+    if (song.encore && !inEncore) {
+      inEncore = true;
+      console.log(dim('  Encore'));
     }
+    const cover = song.isCover ? dim(` (${song.artist} cover)`) : '';
+    console.log(`  ${dim(String(i + 1).padStart(2))}  ${song.title}${cover}`);
+  });
+  console.log();
+}
 
-    const selected = await chooseSetlist(setlists);
-    //console.log('\n🔍 DEBUG selected setlist:', selected);
-    console.log(`\n🎶 ${selected.mainSongs.length} songs by ${selected.mainArtist}.`);
+function printProgress(done, total) {
+  if (!process.stdout.isTTY) return;
+  process.stdout.write(`\rFinding songs on Spotify… ${done}/${total}`);
+}
 
-    let combinedSongs = selected.mainSongs.map(title => ({
-      title,
-      artist: selected.mainArtist
-    }));
+function describe(shows) {
+  const [main, ...others] = shows;
+  const withOthers = others.length ? ` with ${others.map((o) => o.artist.name).join(', ')}` : '';
+  const text = `${main.artist.name} live at ${main.venue.name}, ${main.venue.city} on ${main.date}${withOthers}. Setlist data from setlist.fm.`;
+  return text.length > 300 ? text.slice(0, 297) + '...' : text;
+}
 
-  const addedArtists = new Set([selected.mainArtist]);
+function printSummary({ name, playlist, added, missing, duplicates }) {
+  console.log(`\n${green('✔')} Created ${bold(name)} with ${added} songs`);
+  console.log(`  ${playlist.external_urls?.spotify ?? `https://open.spotify.com/playlist/${playlist.id}`}`);
 
-  if (selected.openers.length > 0) {
-    console.log('\n🎤 Openers found:');
-    selected.openers.forEach((opener, i) => {
-        console.log(`  ${i + 1}. ${opener.artist} (${opener.songs.length} songs)`);
-    });
-
-    const addOpeners = await promptUser('Would you like to include opener songs too? (y/n): ');
-    if (addOpeners.toLowerCase() === 'y') {
-        for (const opener of selected.openers) {
-        if (addedArtists.has(opener.artist)) continue; // 🧹 skip duplicates
-
-        console.log(`✅ Adding songs from ${opener.artist}`);
-        combinedSongs.push(...opener.songs.map(title => ({
-            title,
-            artist: opener.artist
-        })));
-
-        addedArtists.add(opener.artist);
-        }
-    }
+  if (missing.length) {
+    console.log(`\n${yellow(`Not found on Spotify (${missing.length}):`)}`);
+    for (const s of missing) console.log(`  - ${s.title} ${dim(`(${s.artist})`)}`);
   }
-
-const others = await getOtherSetlistsAtVenue(selected.venueId, selected.eventDate, selected.mainArtist);
-
-if (others.length > 0) {
-  console.log('\n🎤 Other performers found on the same date and venue:');
-  for (const other of others) {
-    if (addedArtists.has(other.artist)) continue;
-
-    const confirm = await promptUser(`Include setlist from ${other.artist}? (${other.songs.length} songs) (y/n): `);
-    if (confirm.toLowerCase() === 'y') {
-      console.log(`✅ Adding songs from ${other.artist}`);
-      combinedSongs.push(...other.songs.map(title => ({
-        title,
-        artist: other.artist
-      })));
-      addedArtists.add(other.artist);
-    }
+  if (duplicates.length) {
+    console.log(dim(`\nSkipped ${duplicates.length} repeated song(s): ${duplicates.map((s) => s.title).join(', ')}`));
   }
 }
 
-    const playlistName = await promptUser('\n🎧 Enter a name for your new Spotify playlist: ');
-
-    const token = await authorize();
-    await createPlaylistFromSetlist(selected.mainArtist, combinedSongs, token, playlistName);
-
-    console.log('\n✅ Playlist created successfully!');
-  } catch (err) {
-    console.error('❌ Error:', err.response?.data || err.message || err);
+main().catch((err) => {
+  if (err?.name === 'ExitPromptError') {
+    console.log('\nCancelled.');
+    process.exitCode = 130;
+  } else if (err instanceof UserError) {
+    console.error(`\n${styleText('red', '✖')} ${err.message}`);
+    process.exitCode = 1;
+  } else if (err?.name === 'HttpError') {
+    console.error(`\n${styleText('red', '✖')} ${friendlyHttpError(err)}`);
+    process.exitCode = 1;
+  } else if (err?.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION' || err?.code === 'ERR_PARSE_ARGS_INVALID_OPTION_VALUE') {
+    console.error(`${err.message}\nRun "setlistify --help" for usage.`);
+    process.exitCode = 1;
+  } else {
+    console.error(err);
+    process.exitCode = 1;
   }
-})();
+});
+
+function friendlyHttpError(err) {
+  if (err.service === 'setlist.fm') {
+    if (err.status === 403 || err.status === 401) return 'setlist.fm rejected the API key. Check SETLISTFM_API_KEY in .env.';
+    if (err.status === 429) return 'setlist.fm is rate-limiting requests. Wait a minute and try again.';
+  }
+  if (err.service === 'Spotify') {
+    if (err.status === 400 && /redirect/i.test(err.message)) {
+      return 'Spotify says the redirect URI does not match. Add SPOTIFY_REDIRECT_URI exactly as written to your app in the Spotify Developer Dashboard.';
+    }
+    if (err.status === 401) return 'Spotify login expired or was rejected. Please run the command again.';
+    if (err.status === 403) {
+      return `${err.message}\nMake sure your Spotify account is added under "User Management" in your app's dashboard.`;
+    }
+    if (err.status === 429) return 'Spotify is rate-limiting requests. Wait a little and try again.';
+  }
+  return err.message;
+}
